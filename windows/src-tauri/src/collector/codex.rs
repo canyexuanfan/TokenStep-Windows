@@ -8,7 +8,7 @@ use super::*;
 /// kept legacy "unknown" models from the old parse, so they must re-parse
 /// under the fixed rules (file-level opening-model fallback + new-format
 /// token_usage_record support).
-pub(crate) const CODEX_MODEL_REV: i64 = 2;
+pub(crate) const CODEX_MODEL_REV: i64 = 3;
 
 /// Parse the recently-ACTIVE rollout files on the calling thread, before the
 /// background scan spawns. Long-running sessions keep appending rows to
@@ -96,9 +96,17 @@ fn codex_quick_recent(cache: &mut CollectorCache, max_files: usize, max_total_by
         let fallback_day = day_string_from_epoch(mtime);
         let mut session_id = fallback_session_from_path(&path);
         let mut final_model = String::from("unknown");
-        let mut records: Vec<UsageRecord> = Vec::new();
+        // Pass 1: collect token_count events (cumulative chain) + meta +
+        // model + billing rows. The cumulative DELTA is the authoritative
+        // usage for files that carry the chain — per-response billing rows
+        // (token_usage_record) repeat each turn's full context and would
+        // multi-count months-long sessions by ~5x.
+        let mut events: Vec<(String, i64, i64)> = Vec::new();
+        let mut has_usage_record = false;
+        let mut new_format: Vec<UsageRecord> = Vec::new();
         for line in text.lines() {
-            if !line.contains("token_usage_record")
+            if !line.contains("token_count")
+                && !line.contains("token_usage_record")
                 && !line.contains("turn_context")
                 && !line.contains("session_meta")
             {
@@ -123,26 +131,97 @@ fn codex_quick_recent(cache: &mut CollectorCache, max_files: usize, max_total_by
                         }
                     }
                 }
+                "token_count" => {
+                    let info = obj.pointer("/payload/info");
+                    let cu = info
+                        .and_then(|i| i.pointer("/total_token_usage/total_tokens"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let la = info
+                        .and_then(|i| i.pointer("/last_token_usage/total_tokens"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if let Some(ts) = obj.get("timestamp").and_then(|v| v.as_str()) {
+                        if cu > 0 {
+                            events.push((ts.to_string(), cu, la));
+                        }
+                    }
+                }
                 "token_usage_record" => {
-                    if let Some(rec) = codex_new_format_record(&obj, &final_model, &fallback_day) {
-                        records.push(rec);
+                    has_usage_record = true;
+                    if let Some(rec) = codex_new_format_record(&obj, &final_model, &fallback_day)
+                    {
+                        new_format.push(rec);
                     }
                 }
                 _ => {}
             }
         }
-        if records.iter().any(|r| r.model == "unknown") {
-            if let Some(opening) = records
-                .iter()
-                .find(|r| r.model != "unknown")
-                .map(|r| r.model.clone())
-            {
-                for r in records.iter_mut() {
-                    if r.model == "unknown" {
-                        r.model = opening.clone();
+        let records: Vec<UsageRecord> = if !events.is_empty() {
+            // Delta chain (same rules as the main path, single-file scope):
+            // resume guard on the first event, last-usage fallback on resets,
+            // dedup per cumulative value.
+            events.sort();
+            let mut prev: Option<i64> = None;
+            let mut out: Vec<UsageRecord> = Vec::new();
+            let mut seen_cu: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+            for (ts, cu, la) in events {
+                if !seen_cu.insert(cu) {
+                    prev = Some(cu);
+                    continue;
+                }
+                let delta;
+                match prev {
+                    None => {
+                        if la > 0 {
+                            delta = la;
+                        } else {
+                            prev = Some(cu);
+                            continue;
+                        }
+                    }
+                    Some(p) => {
+                        if cu == p {
+                            continue;
+                        } else if cu > p {
+                            delta = cu - p;
+                        } else if la > 0 {
+                            delta = la;
+                        } else {
+                            continue;
+                        }
                     }
                 }
+                if delta <= 0 {
+                    continue;
+                }
+                out.push(UsageRecord {
+                    date: day_string_from_iso(&ts).unwrap_or_else(|| fallback_day.clone()),
+                    timestamp: Some(ts.clone()),
+                    tool: "Codex".to_string(),
+                    model: final_model.clone(),
+                    usage: TokenUsageCounts {
+                        input_tokens: delta,
+                        output_tokens: 0,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 0,
+                        reasoning_output_tokens: 0,
+                        total_tokens: delta,
+                    },
+                    cost_usd: None,
+                });
+                prev = Some(cu);
             }
+            out
+        } else if has_usage_record {
+            // Pure new-format file (no cumulative chain): per-response
+            // billing rows are the only usage signal.
+            new_format
+        } else {
+            Vec::new()
+        };
+        if records.is_empty() {
+            continue;
         }
         cache.files.insert(
             key,
@@ -1641,7 +1720,6 @@ fn codex_delta_records(
             }
         }
     }
-    let mut epoch = 0usize;
     for (index, event) in events.iter().enumerate().skip(start_index) {
         if !event.cumulative_present() {
             continue;
@@ -1670,7 +1748,6 @@ fn codex_delta_records(
                 } else if codex_is_context_window_sentinel(event) {
                     continue; // synthetic context-window marker
                 } else if codex_is_credible_reset(index, events, current, prev) {
-                    epoch += 1;
                     delta_total = current.total_tokens;
                     is_reset = true;
                 } else {
@@ -1702,10 +1779,14 @@ fn codex_delta_records(
             event.last.as_ref(),
             delta_total,
         );
-        let request_id = format!(
-            "codex:cumulative:{session_id}:{epoch}:{}",
-            current.total_tokens
-        );
+        // GLOBAL dedup by the cumulative value itself: compact/resume writes
+        // fresh rollout files copying the parent's whole event history —
+        // each copy re-runs the delta chain and double-counts the session's
+        // past (measured: 10 dump copies on 2026-11-18 alone, inflating that
+        // day by ~40%). Cumulative totals are per-chain monotonically
+        // increasing and token-precise, so equal values across files are the
+        // same chain event, not a collision.
+        let request_id = format!("codex:cumulative:{}", current.total_tokens);
         if !seen.insert(request_id) {
             previous = Some(current.clone());
             continue;
