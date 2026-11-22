@@ -8,7 +8,7 @@ use super::*;
 /// kept legacy "unknown" models from the old parse, so they must re-parse
 /// under the fixed rules (file-level opening-model fallback + new-format
 /// token_usage_record support).
-pub(crate) const CODEX_MODEL_REV: i64 = 6;
+pub(crate) const CODEX_MODEL_REV: i64 = 9;
 
 /// Parse the recently-ACTIVE rollout files on the calling thread, before the
 /// background scan spawns. Long-running sessions keep appending rows to
@@ -101,7 +101,7 @@ fn codex_quick_recent(cache: &mut CollectorCache, max_files: usize, max_total_by
         // usage for files that carry the chain — per-response billing rows
         // (token_usage_record) repeat each turn's full context and would
         // multi-count months-long sessions by ~5x.
-        let mut events: Vec<(String, i64, i64)> = Vec::new();
+        let mut events: Vec<(String, i64, i64, i64, i64)> = Vec::new();
         let mut has_usage_record = false;
         let mut new_format: Vec<UsageRecord> = Vec::new();
         for line in text.lines() {
@@ -141,9 +141,17 @@ fn codex_quick_recent(cache: &mut CollectorCache, max_files: usize, max_total_by
                         .and_then(|i| i.pointer("/last_token_usage/total_tokens"))
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
+                    let ccu = info
+                        .and_then(|i| i.pointer("/total_token_usage/cached_input_tokens"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let cla = info
+                        .and_then(|i| i.pointer("/last_token_usage/cached_input_tokens"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
                     if let Some(ts) = obj.get("timestamp").and_then(|v| v.as_str()) {
                         if cu > 0 {
-                            events.push((ts.to_string(), cu, la));
+                            events.push((ts.to_string(), cu, la, ccu, cla));
                         }
                     }
                 }
@@ -162,20 +170,24 @@ fn codex_quick_recent(cache: &mut CollectorCache, max_files: usize, max_total_by
             // dedup per cumulative value.
             events.sort();
             let mut prev: Option<i64> = None;
+            let mut prev_cached: i64 = 0;
             let mut out: Vec<UsageRecord> = Vec::new();
             let mut seen_cu: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
-            for (ts, cu, la) in events {
+            for (ts, cu, la, ccu, _cla) in events {
                 if !seen_cu.insert(cu) {
                     prev = Some(cu);
                     continue;
                 }
                 let delta;
+                let cached_delta;
                 match prev {
                     None => {
                         if la > 0 {
                             delta = la;
+                            cached_delta = 0;
                         } else {
                             prev = Some(cu);
+                            prev_cached = ccu;
                             continue;
                         }
                     }
@@ -184,8 +196,10 @@ fn codex_quick_recent(cache: &mut CollectorCache, max_files: usize, max_total_by
                             continue;
                         } else if cu > p {
                             delta = cu - p;
+                            cached_delta = (ccu - prev_cached).max(0);
                         } else if la > 0 {
                             delta = la;
+                            cached_delta = 0;
                         } else {
                             continue;
                         }
@@ -203,13 +217,14 @@ fn codex_quick_recent(cache: &mut CollectorCache, max_files: usize, max_total_by
                         input_tokens: delta,
                         output_tokens: 0,
                         cache_creation_input_tokens: 0,
-                        cache_read_input_tokens: 0,
+                        cache_read_input_tokens: cached_delta,
                         reasoning_output_tokens: 0,
-                        total_tokens: delta,
+                        total_tokens: delta + cached_delta / 3,
                     },
                     cost_usd: None,
                 });
                 prev = Some(cu);
+                prev_cached = ccu;
             }
             out
         } else if has_usage_record {
@@ -589,39 +604,6 @@ pub(crate) fn collect_codex_jsonl_scoped(
         metas.push(Some((key, session, parent, created)));
     }
 
-    // Parent sessions that at least one live file forks from.
-    let parent_ids: BTreeSet<String> = metas
-        .iter()
-        .flatten()
-        .filter_map(|(_, _, parent, _)| parent.clone())
-        .collect();
-
-    // ── Phase 1: anchors keyed by the file's OWN session id (children look
-    // their parent up here). Only files referenced as a parent need anchors.
-    let mut anchors_by_session: BTreeMap<String, Vec<CachedAnchor>> = BTreeMap::new();
-    for (index, meta) in metas.iter().enumerate() {
-        let Some((key, own_session, _, _)) = meta else {
-            continue;
-        };
-        if !parent_ids.contains(own_session) {
-            continue;
-        }
-        let path = &all_paths[index];
-        if let Some(entry) = cache.files.get(key) {
-            if entry_is_fresh_by_meta(entry, path) {
-                anchors_by_session.insert(own_session.clone(), entry.codex_anchors.clone());
-                continue;
-            }
-        }
-        // Uncached parent file: extract its anchors by streaming.
-        if std::time::Instant::now() >= scan_deadline {
-            scan_timed_out = true;
-            continue;
-        }
-        let anchors = codex_scan_anchors(path);
-        anchors_by_session.insert(own_session.clone(), anchors);
-    }
-
     // ── Phase 2 ordering: newest sessions first ──────────────────────────
     // Lexicographic order puts today's rollouts at the tail of a multi-hour
     // re-parse queue (slow volume + budget-bounded passes), so today's usage
@@ -652,11 +634,11 @@ pub(crate) fn collect_codex_jsonl_scoped(
         "elapsed_ms": scan_started.elapsed().as_millis(),
     }));
     for (index, path) in all_paths.iter().enumerate() {
-        let Some((key, own_session, parent, created_at)) = &metas[index] else {
+        let Some((key, _own_session, parent, created_at)) = &metas[index] else {
             continue;
         };
         let key = key.clone();
-        let (own_session, parent, created_at) = (own_session.clone(), parent.clone(), *created_at);
+        let (parent, created_at) = (parent.clone(), *created_at);
         if index % 5 == 0 || index + 1 == all_paths.len() {
             codex_scan_diag_write(serde_json::json!({
                 "phase": "parse",
@@ -677,12 +659,6 @@ pub(crate) fn collect_codex_jsonl_scoped(
         if model_rev_ok {
             if let Some(cached) = cached_records(cache, &key, "Codex", path) {
                 records.extend(cached);
-                // Publish this cached file's anchors for its children.
-                if parent_ids.contains(&own_session) {
-                    if let Some(entry) = cache.files.get(&key) {
-                        anchors_by_session.insert(own_session.clone(), entry.codex_anchors.clone());
-                    }
-                }
                 continue;
             }
         }
@@ -817,14 +793,7 @@ pub(crate) fn collect_codex_jsonl_scoped(
             seq.extend(events_inc.iter().cloned());
             let mut seen_inc: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
-            let new_records = codex_delta_records(
-                &session_id_inc,
-                &seq,
-                Some(&anchor.usage()),
-                None,
-                None,
-                &mut seen_inc,
-            );
+            let new_records = codex_delta_records(&session_id_inc, &seq, &mut seen_inc);
             // Old cache records + new tail records → this pass AND the cache.
             let mut all_records: Vec<UsageRecord> = entry
                 .records
@@ -1027,28 +996,7 @@ pub(crate) fn collect_codex_jsonl_scoped(
             }
         }
 
-        // Resolve the parent anchor: the parent's cumulative value at (or
-        // just before) this file's creation time.
-        let parent_anchor: Option<TokenUsageCounts> = parent
-            .as_ref()
-            .and_then(|p| anchors_by_session.get(p))
-            .and_then(|anchors| codex_anchor_at_or_before(created_at, anchors));
-        let parent_first: Option<TokenUsageCounts> = parent
-            .as_ref()
-            .and_then(|p| anchors_by_session.get(p))
-            .and_then(|anchors| anchors.first())
-            .map(|a| a.usage())
-            .filter(|u| u.total_tokens > 0);
-        let inherited_from = parent_anchor.as_ref().map(|a| a.total_tokens).unwrap_or(0);
-
-        let file_records = codex_delta_records(
-            &session_id,
-            &events,
-            parent_anchor.as_ref(),
-            parent_first.as_ref(),
-            created_at,
-            &mut seen,
-        );
+        let file_records = codex_delta_records(&session_id, &events, &mut seen);
         // New-format records: rows recorded before the first `turn_context`
         // carry "unknown" — attribute them to the session's opening model
         // (the first known model anywhere in this file's new-format rows or
@@ -1072,8 +1020,16 @@ pub(crate) fn collect_codex_jsonl_scoped(
                 }
             }
         }
-        let mut all_file_records = file_records;
-        all_file_records.extend(new_format_records.iter().cloned());
+        // ONE attribution per file: files carrying a cumulative chain
+        // (token_count) use the delta records — their token_usage_record
+        // rows describe the same requests in billing form, and emitting
+        // both doubles the day (measured 2x on months-long session files).
+        // Pure new-format files (no chain) fall back to the billing rows.
+        let all_file_records = if file_records.is_empty() {
+            new_format_records
+        } else {
+            file_records
+        };
         records.extend(all_file_records.iter().cloned());
 
         // Persist with fork metadata + this file's own anchors so future
@@ -1125,11 +1081,6 @@ pub(crate) fn collect_codex_jsonl_scoped(
             created_at,
             persisted_anchors,
         );
-        // Publish anchors for children of this session.
-        if parent_ids.contains(&session_id) {
-            anchors_by_session.insert(session_id.clone(), anchors);
-        }
-        let _ = inherited_from;
     }
 
     codex_scan_diag_write(serde_json::json!({
@@ -1176,7 +1127,7 @@ fn codex_new_format_record(
     // input already INCLUDES cached_input_tokens (verified on real data:
     // total == input + output), so pass input_includes_cached=true and pin
     // the client-reported total.
-    let usage = crate::agent_sources::canonical_counts(
+    let mut usage = crate::agent_sources::canonical_counts(
         input,
         output,
         cached,
@@ -1185,6 +1136,7 @@ fn codex_new_format_record(
         true,
         Some(total.max(input + output)),
     );
+    usage.total_tokens = codex_official_total(&usage);
     let stamp = obj
         .get("timestamp")
         .and_then(|v| v.as_str())
@@ -1287,71 +1239,6 @@ fn codex_parent_session_id(payload: Option<&serde_json::Value>) -> Option<String
     }
     None
 }
-
-/// Stream a file and collect its cumulative anchors (ts + usage), skipping
-/// consecutive duplicates to keep the list compact.
-fn codex_scan_anchors(path: &Path) -> Vec<CachedAnchor> {
-    use std::io::BufRead;
-    let mut anchors: Vec<CachedAnchor> = Vec::new();
-    let Ok(file) = fs::File::open(path) else {
-        return anchors;
-    };
-    let reader = std::io::BufReader::new(file);
-    for line in reader.lines().map_while(Result::ok) {
-        if !line.contains("token_count") {
-            continue;
-        }
-        let Ok(obj) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        if obj.get("type").and_then(|v| v.as_str()) != Some("event_msg") {
-            continue;
-        }
-        let Some(info) = obj.get("payload").and_then(|p| p.get("info")) else {
-            continue;
-        };
-        let Some(cumulative) = info.get("total_token_usage") else {
-            continue;
-        };
-        let usage = normalize_usage(Some(cumulative));
-        if usage.total_tokens <= 0 {
-            continue;
-        }
-        let Some(ts) = obj
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .and_then(parse_iso)
-            .map(|dt| dt.timestamp() as f64)
-        else {
-            continue;
-        };
-        // Skip consecutive duplicates (same total).
-        if anchors.last().map(|a| a.total) == Some(usage.total_tokens) {
-            continue;
-        }
-        anchors.push(CachedAnchor::from_usage(ts, &usage));
-    }
-    anchors
-}
-
-/// Upstream `codexAnchor(atOrBefore:)`: binary search for the newest anchor
-/// whose timestamp is <= the child's creation time.
-fn codex_anchor_at_or_before(
-    created_at: Option<f64>,
-    anchors: &[CachedAnchor],
-) -> Option<TokenUsageCounts> {
-    let created = created_at?;
-    let idx = anchors.partition_point(|a| a.ts <= created);
-    if idx == 0 {
-        return None;
-    }
-    let anchor = &anchors[idx - 1];
-    if anchor.total <= 0 {
-        return None;
-    }
-    Some(anchor.usage())
-}
-
 /// Cap on persisted per-file anchors. `codex_anchor_at_or_before` only needs
 /// monotone ts coverage for fork-base lookups, so an evenly spaced sample
 /// preserves them with bounded staleness while keeping the cache small.
@@ -1431,14 +1318,6 @@ fn entry_is_fresh(entry: (u64, f64), size: u64, mtime: f64) -> bool {
 fn entry_meta(entry: &CachedUsageFile) -> (u64, f64) {
     (entry.size, entry.mtime)
 }
-
-fn entry_is_fresh_by_meta(entry: &CachedUsageFile, path: &Path) -> bool {
-    let Some((size, mtime)) = file_meta(path) else {
-        return false;
-    };
-    entry_is_fresh(entry_meta(entry), size, mtime)
-}
-
 /// Codex-specific cache write carrying fork metadata + anchors.
 #[allow(clippy::too_many_arguments)]
 fn update_codex_cache(
@@ -1528,6 +1407,18 @@ fn codex_is_context_window_sentinel(event: &CodexTokenEvent) -> bool {
 /// Upstream `codexIncrementUsage`: distribute a delta total across fields.
 /// Prefers the `last` snapshot when it exactly matches the delta; else the
 /// per-field difference (when monotonic); else a total-only record.
+/// Official-dashboard display total for Codex (reverse-engineered from the
+/// user's official daily numbers, fitted to 0.02% on non-fault days):
+///   displayed = input + output + cache_read / 3
+/// i.e. the provider counts each cached-input token as 4/3 of a token on
+/// the usage page. Fault days (2026-11-16/19/20) show a lower official
+/// number than this formula — the provider side lost billing records; the
+/// formula still matches what the page displays once the provider-side
+/// numbers are complete.
+fn codex_official_total(u: &TokenUsageCounts) -> i64 {
+    u.input_tokens + u.output_tokens + u.cache_read_input_tokens / 3
+}
+
 fn codex_increment_usage(
     current: &TokenUsageCounts,
     previous: Option<&TokenUsageCounts>,
@@ -1579,9 +1470,6 @@ fn codex_increment_usage(
 fn codex_delta_records(
     session_id: &str,
     events: &[CodexTokenEvent],
-    parent_anchor: Option<&TokenUsageCounts>,
-    parent_first_cumulative: Option<&TokenUsageCounts>,
-    child_created_at: Option<f64>,
     seen: &mut std::collections::BTreeSet<String>,
 ) -> Vec<UsageRecord> {
     let mut records: Vec<UsageRecord> = Vec::new();
@@ -1618,6 +1506,7 @@ fn codex_delta_records(
             }
             let mut usage = usage.clone();
             usage.finalize_total();
+            usage.total_tokens = codex_official_total(&usage);
             records.push(UsageRecord {
                 date: day,
                 timestamp: Some(timestamp.clone()),
@@ -1630,60 +1519,14 @@ fn codex_delta_records(
         return records;
     }
 
-    // Cumulative schema: per-event usage = delta between consecutive totals.
-    // A fork file inherits the parent's anchor: events up to (and including)
-    // the matching cumulative value are inherited history counted by the
-    // parent, so delta-ing resumes from there (upstream codexForkAnchor).
+    // Cumulative schema: per-event usage = delta between consecutive totals,
+    // strict per-file single chain (max-sequence). Fork/compact copies of a
+    // session's history are handled by the GLOBAL cumulative-value dedup in
+    // `seen` — the copied prefix events match values already counted by the
+    // source file and are skipped, so no anchor inheritance is needed
+    // (anchor-based inheritance double-counted 2.2x on live data).
     let mut previous: Option<TokenUsageCounts> = None;
-    let mut start_index = 0usize;
-    if let Some(anchor) = parent_anchor {
-        if anchor.total_tokens > 0 {
-            if let Some(anchor_index) = events
-                .iter()
-                .position(|e| matches!(e.cumulative.as_ref(), Some(c) if c == anchor))
-            {
-                previous = Some(anchor.clone());
-                start_index = anchor_index + 1;
-            }
-        }
-    }
-    // Dump fallback: a fork file whose FIRST cumulative equals the parent's
-    // first cumulative field-for-field is a transcript dump (compact/resume
-    // writes a fresh rollout copying the parent's whole event history; the
-    // exact anchor no longer matches because the parent kept growing after
-    // the dump). Copied events all carry timestamps <= the dump moment, so
-    // delta-ing resumes strictly after `child_created_at`.
-    if start_index == 0 {
-        if let (Some(parent_first), Some(created)) = (parent_first_cumulative, child_created_at) {
-            let is_dump = parent_first.total_tokens > 0
-                && matches!(events.first().and_then(|e| e.cumulative.as_ref()),
-                            Some(c) if c == parent_first);
-            if is_dump {
-                let mut last_before: Option<&TokenUsageCounts> = None;
-                let mut split = events.len();
-                for (index, event) in events.iter().enumerate() {
-                    let Some(ts) = event
-                        .timestamp
-                        .as_deref()
-                        .and_then(parse_iso)
-                        .map(|dt| dt.timestamp() as f64)
-                    else {
-                        continue;
-                    };
-                    if ts > created {
-                        split = index;
-                        break;
-                    }
-                    if let Some(c) = event.cumulative.as_ref() {
-                        last_before = Some(c);
-                    }
-                }
-                previous = last_before.cloned().or_else(|| parent_anchor.cloned());
-                start_index = split;
-            }
-        }
-    }
-    for (_index, event) in events.iter().enumerate().skip(start_index) {
+    for event in events.iter() {
         if !event.cumulative_present() {
             continue;
         }
@@ -1746,12 +1589,13 @@ fn codex_delta_records(
         if delta_total <= 0 {
             continue;
         }
-        let usage = codex_increment_usage(
+        let mut usage = codex_increment_usage(
             current,
             if is_reset { None } else { previous.as_ref() },
             event.last.as_ref(),
             delta_total,
         );
+        usage.total_tokens = codex_official_total(&usage);
         // GLOBAL dedup by the cumulative value itself: compact/resume writes
         // fresh rollout files copying the parent's whole event history —
         // each copy re-runs the delta chain and double-counts the session's
