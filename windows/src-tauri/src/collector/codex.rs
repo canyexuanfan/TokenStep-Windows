@@ -8,7 +8,7 @@ use super::*;
 /// kept legacy "unknown" models from the old parse, so they must re-parse
 /// under the fixed rules (file-level opening-model fallback + new-format
 /// token_usage_record support).
-pub(crate) const CODEX_MODEL_REV: i64 = 3;
+pub(crate) const CODEX_MODEL_REV: i64 = 6;
 
 /// Parse the recently-ACTIVE rollout files on the calling thread, before the
 /// background scan spawns. Long-running sessions keep appending rows to
@@ -149,8 +149,7 @@ fn codex_quick_recent(cache: &mut CollectorCache, max_files: usize, max_total_by
                 }
                 "token_usage_record" => {
                     has_usage_record = true;
-                    if let Some(rec) = codex_new_format_record(&obj, &final_model, &fallback_day)
-                    {
+                    if let Some(rec) = codex_new_format_record(&obj, &final_model, &fallback_day) {
                         new_format.push(rec);
                     }
                 }
@@ -1497,10 +1496,6 @@ impl CodexTokenEvent {
     }
 }
 
-/// A first-event cumulative above this (with a valid per-turn snapshot) is
-/// treated as an inherited counter from a resume chain, not fresh usage.
-const INHERITED_COUNTER_FLOOR_TOKENS: i64 = 10_000_000;
-
 /// Upstream `isCodexBreakdownConsistent`: all parts non-negative, input+output
 /// equals total, cache contained in input, reasoning contained in output.
 fn codex_breakdown_consistent(u: &TokenUsageCounts, total: i64) -> bool {
@@ -1528,38 +1523,6 @@ fn codex_is_context_window_sentinel(event: &CodexTokenEvent) -> bool {
         && event.last.as_ref().map(|l| l.total_tokens).unwrap_or(0) == 0
         && event.model_context_window > 0
         && c.total_tokens == event.model_context_window
-}
-
-/// Upstream `isCredibleCodexReset`: a drop in the cumulative total counts as a
-/// counter reset only if the `last` snapshot matches the new value, or a later
-/// event climbs from it while staying below the previous maximum.
-fn codex_is_credible_reset(
-    index: usize,
-    events: &[CodexTokenEvent],
-    current: &TokenUsageCounts,
-    previous: &TokenUsageCounts,
-) -> bool {
-    if let Some(last) = events[index].last.as_ref() {
-        if last.total_tokens == current.total_tokens
-            && codex_breakdown_consistent(last, current.total_tokens)
-        {
-            return true;
-        }
-    }
-    for candidate in events.iter().skip(index + 1) {
-        let Some(next) = candidate.cumulative.as_ref() else {
-            continue;
-        };
-        if next.total_tokens <= 0 {
-            continue;
-        }
-        if next.total_tokens == current.total_tokens {
-            continue;
-        }
-        return next.total_tokens > current.total_tokens
-            && next.total_tokens < previous.total_tokens;
-    }
-    false
 }
 
 /// Upstream `codexIncrementUsage`: distribute a delta total across fields.
@@ -1720,7 +1683,7 @@ fn codex_delta_records(
             }
         }
     }
-    for (index, event) in events.iter().enumerate().skip(start_index) {
+    for (_index, event) in events.iter().enumerate().skip(start_index) {
         if !event.cumulative_present() {
             continue;
         }
@@ -1747,27 +1710,37 @@ fn codex_delta_records(
                     is_reset = false;
                 } else if codex_is_context_window_sentinel(event) {
                     continue; // synthetic context-window marker
-                } else if codex_is_credible_reset(index, events, current, prev) {
-                    delta_total = current.total_tokens;
-                    is_reset = true;
                 } else {
-                    continue; // non-credible drop — skip rather than guess
+                    // Drop in the cumulative total: an interleaved second
+                    // chain (months-long session files carry the main
+                    // thread's and subagents' cumulative chains interleaved)
+                    // or a counter reset. Sub-chain rows would re-run the
+                    // whole chain and multi-count 2x+ per file (measured:
+                    // one 2.3GB file yielded 1685M via per-turn fallbacks
+                    // vs 839M via the strict max-sequence delta). The
+                    // max-sequence rule counts only the main chain's
+                    // monotonic increments; drops are ignored, never
+                    // dumped wholesale onto the event's day.
+                    continue;
                 }
             }
             None => {
-                // Inherited-counter guard: a first cumulative in the tens of
-                // millions+ with a valid per-turn snapshot is a resumed
-                // counter (resume chains point parent_thread_id at the
-                // ORIGINAL session, whose anchors long stopped growing, so
-                // fork anchoring can't reach it). Count only this turn's
-                // real usage instead of re-counting the whole history.
+                // Inherited-counter guard: the first cumulative of a resumed
+                // chain holds the ORIGINAL session's whole history (resume
+                // chains point parent_thread_id there, whose anchors long
+                // stopped growing, so fork anchoring can't reach it). With a
+                // valid per-turn snapshot count that turn's real usage;
+                // WITHOUT one anchor here (no record, resume deltas from it)
+                // — dumping the entire history onto this event's day
+                // multi-counts by 5-22x (measured on live data).
                 let last_total = event.last.as_ref().map(|l| l.total_tokens).unwrap_or(0);
-                if current.total_tokens > INHERITED_COUNTER_FLOOR_TOKENS && last_total > 0 {
+                if last_total > 0 {
                     delta_total = last_total;
+                    is_reset = false;
                 } else {
-                    delta_total = current.total_tokens;
+                    previous = Some(current.clone());
+                    continue;
                 }
-                is_reset = false;
             }
         }
         if delta_total <= 0 {
