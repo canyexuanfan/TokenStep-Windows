@@ -145,6 +145,7 @@ pub(crate) fn collect_workbuddy(cache: &mut CollectorCache) -> (Vec<UsageRecord>
                     codex_parent_session: None,
                     codex_created_at: None,
                     codex_anchors: Vec::new(),
+                    codex_tur_era: false,
                     cursor_est_rev: None,
                     model_rev: Some(WORKBUDDY_MODEL_REV),
                 },

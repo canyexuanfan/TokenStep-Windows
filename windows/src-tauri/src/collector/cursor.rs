@@ -357,6 +357,7 @@ pub(crate) fn collect_cursor_transcripts(
                     codex_parent_session: None,
                     codex_created_at: None,
                     codex_anchors: Vec::new(),
+                    codex_tur_era: false,
                     cursor_est_rev: Some(CURSOR_EST_REV),
                     model_rev: None,
                 },

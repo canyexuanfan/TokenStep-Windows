@@ -1438,6 +1438,11 @@ pub fn cursor_credential_for_check() -> Option<crate::cursor_usage::CursorCreden
     crate::cursor_usage::read_credential()
 }
 
+/// Public shim for the cursor_diag example: the system HTTP(S) proxy, if any.
+pub fn system_proxy_for_check() -> Option<String> {
+    net::system_proxy()
+}
+
 pub fn collect_for_check() -> models::UsageSnapshot {
     collector::collect(false, None)
 }

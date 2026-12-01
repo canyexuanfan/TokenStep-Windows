@@ -617,24 +617,17 @@ fn fetch_cursor_once(provider: &QuotaProvider) -> ProviderQuota {
         Ok(c) => c,
         Err(_) => return unavailable(provider, Some("Cursor 额度暂不可用"), QuotaStatus::Unavailable),
     };
-    // The legacy cookie-based usage-summary endpoint rejects the decrypted
-    // token with 401 on current Cursor builds; the working channel is the
-    // Connect-Protocol dashboard POST with Bearer auth (same recipe the
-    // Token Rank client uses).
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let day_of_month = chrono::Datelike::day(&chrono::Local::now()) as i64;
-    let month_start_ms = now_ms - (day_of_month - 1) * 86_400_000i64;
-    let body = serde_json::json!({
-        "startDate": month_start_ms,
-        "endDate": month_start_ms + 31 * 86_400_000i64,
-    })
-    .to_string();
+    // GetCurrentPeriodUsage is the RPC the Cursor client itself uses for its
+    // usage banner: plan usage percent for the included-usage window plus the
+    // on-demand spend limit. (The usage-events route lists individual
+    // requests but carries no quota totals; the legacy cookie route needs a
+    // browser session.)
     let parsed: serde_json::Value = match client
-        .post("https://api2.cursor.sh/aiserver.v1.DashboardService/GetFilteredUsageEvents")
+        .post("https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage")
         .header("Content-Type", "application/json")
         .header("Connect-Protocol-Version", "1")
         .header("Authorization", format!("Bearer {}", token))
-        .body(body)
+        .body(serde_json::json!({}).to_string())
         .send()
     {
         Ok(r) if r.status().is_success() => r.json().unwrap_or_default(),
@@ -670,50 +663,86 @@ fn fetch_cursor_once(provider: &QuotaProvider) -> ProviderQuota {
             )
         }
     };
-    // Aggregate the usage events for the window: credits spent, calls, tokens.
-    let mut cents = 0.0f64;
-    let mut calls = 0i64;
-    let mut tokens = 0i64;
-    if let Some(list) = parsed
-        .pointer("/usageEventsDisplay")
-        .or_else(|| parsed.pointer("/usageEvents"))
-        .and_then(|v| v.as_array())
-    {
-        for ev in list {
-            calls += 1;
-            if let Some(c) = ev
-                .get("totalCents")
-                .or_else(|| ev.get("total_cost"))
-                .and_then(|v| {
-                    v.as_str()
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .or_else(|| v.as_f64())
+
+    // plan_usage.total_percent_used drives the included-usage window; the
+    // on-demand spend limit is a second window when a limit is configured.
+    let plan = parsed.pointer("/planUsage");
+    let display = parsed
+        .get("displayMessage")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let reset_iso = parsed
+        .pointer("/billingCycleEnd")
+        .and_then(|v| v.as_i64())
+        .map(|ms| {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .map(|dt| {
+                    dt.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
+                        .format("%Y-%m-%dT%H:%M:%S%:z")
+                        .to_string()
                 })
-            {
-                cents += c;
-            }
-            if let Some(tu) = ev.get("tokenUsage") {
-                tokens += tu.get("totalTokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                .unwrap_or_default()
+        });
+    let mut windows: Vec<QuotaWindow> = Vec::new();
+    if let Some(plan) = plan {
+        // total_percent_used is the plan's included-usage share. When the
+        // provider hides per-bucket numbers (bonus spend etc.), fall back to
+        // total_percent_used alone — measured: auto == total == 100 while
+        // api is absent on weekly-included plans.
+        let auto = plan
+            .get("autoPercentUsed")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let api = plan
+            .get("apiPercentUsed")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let total_used = plan
+            .get("totalPercentUsed")
+            .and_then(|v| v.as_f64())
+            .unwrap_or_else(|| auto.max(api));
+        if total_used > 0.0 || auto > 0.0 || api > 0.0 {
+            windows.push(QuotaWindow {
+                kind: QuotaWindowKind::Weekly,
+                used_percent: total_used.clamp(0.0, 100.0),
+                remaining: None,
+                total: None,
+                resets_at: reset_iso.clone(),
+            });
+        }
+    }
+    if let Some(spend) = parsed.pointer("/spendLimitUsage") {
+        let limit = spend.get("individualLimit").and_then(|v| v.as_f64());
+        let used = spend.get("individualUsed").and_then(|v| v.as_f64());
+        if let (Some(limit), Some(used)) = (limit, used) {
+            if limit > 0.0 {
+                windows.push(QuotaWindow {
+                    kind: QuotaWindowKind::Spend,
+                    used_percent: (used / limit * 100.0).clamp(0.0, 100.0),
+                    remaining: Some((limit - used).max(0.0)),
+                    total: Some(limit),
+                    resets_at: None,
+                });
             }
         }
     }
-    let dollars = cents / 100.0;
-    let display = format!(
-        "本月已用 ${:.2}（{} 次调用 · {} tokens）",
-        dollars, calls, tokens
-    );
-    let windows = vec![QuotaWindow {
-        kind: QuotaWindowKind::Spend,
-        used_percent: 0.0,
-        remaining: Some(dollars),
-        total: None,
-        resets_at: None,
-    }];
+    if windows.is_empty() {
+        // The provider answered but reported no usage at all (nothing used,
+        // or usage display disabled): surface the provider's own message.
+        return ProviderQuota {
+            provider,
+            windows: vec![],
+            status: QuotaStatus::Available,
+            message: Some(display.unwrap_or_else(|| "官方接口未返回用量数据".to_string())),
+        };
+    }
+    let message = display.or_else(|| Some("含套餐内额度与按需消费上限".to_string()));
     ProviderQuota {
         provider,
         windows,
         status: QuotaStatus::Available,
-        message: Some(display),
+        message,
     }
 }
 

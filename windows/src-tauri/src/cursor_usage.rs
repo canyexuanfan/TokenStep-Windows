@@ -15,7 +15,10 @@ use std::collections::BTreeMap;
 
 const PRIMARY_URL: &str =
     "https://api2.cursor.sh/aiserver.v1.DashboardService/GetFilteredUsageEvents";
-const FALLBACK_URL: &str = "https://cursor.com/api/dashboard/get-filtered-usage-events";
+// The cursor.com dashboard route was measured unusable from a desktop app:
+// it requires a browser Origin plus a web login session (the API token gets
+// a 307-to-login even with Origin set), so there is no fallback — failures
+// are reported with their real reason instead of a doomed second call.
 const MAX_PAGES: usize = 20;
 const PAGE_SIZE: usize = 100;
 
@@ -211,29 +214,17 @@ pub fn refresh(history_days: i64) -> Result<CursorUsageCache, String> {
         let page_events = match primary {
             Ok(ev) => ev,
             Err(e1) => {
-                let primary_err = e1.clone();
-                match fetch_page(FALLBACK_URL, &cred, &body) {
-                    Ok(ev) => ev,
-                    Err(e2) => {
-                        // Both endpoints failed: persist BOTH reasons for the
-                        // overlay-verify loop (the pass must not hard-fail).
-                        let diag = paths::app_support_root()
-                            .join("cache")
-                            .join("cursor-usage-diag.json");
-                        let safe = format!(
-                            "{{\"primary\":\"{}\",\"fallback\":\"{}\"}}",
-                            primary_err.replace('"', "'"),
-                            e2.replace('"', "'")
-                        );
-                        let _ = std::fs::write(&diag, safe);
-                        if events.is_empty() {
-                            return Err(format!(
-                                "Cursor 用量暂不可用（primary: {primary_err} | fallback: {e2}）"
-                            ));
-                        }
-                        break;
-                    }
+                // Persist the real reason for the overlay-verify loop (the
+                // pass must not hard-fail).
+                let diag = paths::app_support_root()
+                    .join("cache")
+                    .join("cursor-usage-diag.json");
+                let safe = format!("{{\"primary\":\"{}\"}}", e1.replace('"', "'"));
+                let _ = std::fs::write(&diag, safe);
+                if events.is_empty() {
+                    return Err(format!("Cursor 用量暂不可用（{e1}）"));
                 }
+                break;
             }
         };
         {

@@ -200,32 +200,34 @@ pub fn collect(
 // Codex
 // ---------------------------------------------------------------------------
 
-/// How long the collector waits for a Codex JSONL scan before falling back to
-/// the last completed scan. The sessions root can be a junction onto a
-/// pathologically slow volume where a single read_dir/stat blocks for
-/// minutes — nothing an in-loop deadline can cancel — so the scan runs on a
-/// throwaway thread and a hung volume degrades Codex freshness instead of
-/// freezing every refresh pass.
+/// How long a refresh pass waits for the Codex scan before going on without
+/// it. The sessions root can be a junction onto a pathologically slow volume
+/// where a single read_dir/stat blocks for minutes — nothing an in-loop
+/// deadline can cancel — so the scan runs on a detached thread and a hung
+/// volume degrades Codex freshness instead of freezing every refresh pass.
 const CODEX_SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Result of one Codex JSONL scan, kept so later passes can serve the last
-/// good data while a scan thread is still stuck on slow storage.
-#[derive(Debug, Clone)]
-struct CodexScanOutcome {
-    records: Vec<UsageRecord>,
-    files: i64,
-    timed_out: bool,
-    live_paths: BTreeSet<String>,
-    codex_entries: BTreeMap<String, CachedUsageFile>,
-}
+/// Result of a Codex scan that finished AFTER its refresh pass stopped
+/// waiting. A scan reports only what changed (ops against the shared cache);
+/// a late result waits here and the next pass applies it exactly once. It is
+/// never a snapshot to replay: the shared cache is the single source of
+/// truth for what gets served, so a slow scan can neither serve stale
+/// records nor overwrite fresher entries written since it started.
+static CODEX_SCAN_PENDING: std::sync::Mutex<Option<codex::CodexScanResult>> =
+    std::sync::Mutex::new(None);
 
-static CODEX_SCAN_MEMO: std::sync::Mutex<Option<CodexScanOutcome>> = std::sync::Mutex::new(None);
-
-/// Set while a codex-scan thread is alive. While it stays set (thread stuck
-/// on slow storage), later passes serve the memo instead of spawning more
-/// threads — one detached thread max, not one per refresh interval.
+/// Set while a codex-scan thread is alive: one detached thread max, not one
+/// per refresh interval. A guard resets it when the thread ends (panic
+/// included). `CODEX_SCAN_STARTED_MS` lets a later pass take over from a
+/// thread stuck longer than `codex::CODEX_SCAN_STUCK_AFTER` on slow storage —
+/// otherwise one hung read would freeze Codex until the app restarts.
 static CODEX_SCAN_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static CODEX_SCAN_STARTED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Identifies the scan that owns the in-flight slot. A takeover bumps it, so
+/// the thread that was taken over from no longer clears the slot when it
+/// finally ends.
+static CODEX_SCAN_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn aggregate(
     records: Vec<UsageRecord>,
@@ -768,7 +770,8 @@ fn jsonl_files_under(root: &Path) -> Vec<PathBuf> {
     entries.flatten().filter(|p| p.is_file()).collect()
 }
 
-/// Newest-first, deadline-bounded DFS for JSONL rollouts (Codex).
+/// Newest-first, deadline-bounded DFS for Codex rollouts (`*.jsonl` and the
+/// `*.jsonl.zst` archives Codex compresses idle rollouts into).
 ///
 /// The Codex sessions root can be a junction onto a slow volume where even a
 /// metadata walk takes minutes (41 GB / cloud-synced backups). The glob walk
@@ -799,9 +802,11 @@ fn jsonl_files_under_budget(root: &Path, deadline: std::time::Instant) -> (Vec<P
             })
         });
         // Short-circuit: directory unchanged since the last walk — reuse its
-        // cached direct file list and only descend into its subdirectories
-        // (their own mtimes are checked at their level, so any new session
-        // file still gets discovered: appending bumps the day dir's mtime).
+        // cached file list and only descend into its subdirectories. A
+        // directory's mtime only moves when entries are added, removed or
+        // renamed (a new rollout, or a `.jsonl` compressed to `.jsonl.zst`),
+        // which is exactly what changes the list; appended content is
+        // detected later by the per-file size/mtime check.
         if let (Some(mtime), Some(entry)) = (dir_mtime, dir_cache.dirs.get(&dir_key)) {
             if entry.mtime == mtime {
                 for f in &entry.files {
@@ -820,12 +825,10 @@ fn jsonl_files_under_budget(root: &Path, deadline: std::time::Instant) -> (Vec<P
         let mut files: Vec<String> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
+            let is_rollout = is_codex_rollout(&path);
             match entry.file_type() {
                 Ok(ft) if ft.is_dir() => dirs.push(path),
-                Ok(ft)
-                    if ft.is_file()
-                        && path.extension().and_then(|e| e.to_str()) == Some("jsonl") =>
-                {
+                Ok(ft) if ft.is_file() && is_rollout => {
                     out.push(path.clone());
                     files.push(path.to_string_lossy().to_string());
                 }
@@ -849,14 +852,26 @@ fn jsonl_files_under_budget(root: &Path, deadline: std::time::Instant) -> (Vec<P
         dirs.reverse();
         stack.extend(dirs);
     }
-    save_codex_dir_cache(&dir_cache);
+    save_codex_dir_cache(&mut dir_cache);
     (out, timed_out)
 }
 
+/// A Codex rollout: plain `*.jsonl`, or the `*.jsonl.zst` archive the CLI
+/// writes after a rollout has been idle for some days (same content, zstd).
+/// Other `.zst` files are not rollouts.
+pub(crate) fn is_codex_rollout(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.ends_with(".jsonl") || name.ends_with(".jsonl.zst")
+}
+
 /// Per-directory walk cache for the Codex sessions tree (see
-/// `jsonl_files_under_budget`): own mtime + direct jsonl files + subdir
+/// `jsonl_files_under_budget`): own mtime + direct rollout files + subdir
 /// names. Persisted so steady-state walks skip re-reading unchanged
-/// directories on the slow volume.
+/// directories on the slow volume. The version is stamped on save and
+/// checked on load — it was never stamped before, so the cache was silently
+/// rejected on every load; bumped when the file filter changes.
+const CODEX_DIR_CACHE_VERSION: i32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CodexDirCache {
     version: i32,
@@ -875,11 +890,12 @@ fn load_codex_dir_cache() -> CodexDirCache {
     fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str::<CodexDirCache>(&text).ok())
-        .filter(|c| c.version == 1)
+        .filter(|c| c.version == CODEX_DIR_CACHE_VERSION)
         .unwrap_or_default()
 }
 
-fn save_codex_dir_cache(cache: &CodexDirCache) {
+fn save_codex_dir_cache(cache: &mut CodexDirCache) {
+    cache.version = CODEX_DIR_CACHE_VERSION;
     let path = paths::codex_dir_cache_json();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -954,6 +970,11 @@ struct CachedUsageFile {
     /// "unknown" models forever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_rev: Option<i64>,
+    /// Codex only: the rollout has reached its `token_usage_record` era —
+    /// per-request rows are the attribution source from there on and its
+    /// `token_count` events are twins of rows already counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    codex_tur_era: bool,
 }
 
 /// One cumulative anchor point: (epoch secs, usage snapshot).
@@ -1160,6 +1181,7 @@ fn update_cache(
             scan_offset: 0,
             cursor_est_rev: None,
             model_rev: None,
+            codex_tur_era: false,
         },
     );
 }
